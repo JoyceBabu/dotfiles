@@ -1,0 +1,524 @@
+I couldn't open your repo, so I don't know what your existing `setup.sh` and root `.gitignore` contain. For those two files, merge the parts shown here into what you already have.
+
+### `utils/requirements.txt`
+
+```
+tree-sitter-language-pack
+```
+
+### `utils/.stow-local-ignore`
+
+```
+\.venv
+^/requirements\.txt
+\.git
+\.gitignore
+^/README.*
+^/LICENSE.*
+```
+
+### `.gitignore` (repo root, add this line)
+
+```
+utils/.venv/
+```
+
+### `setup.sh`
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+DOTFILES="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+UTILS="$DOTFILES/utils"
+
+# Shared Python venv for utils (not version controlled)
+python3 -m venv "$UTILS/.venv"
+"$UTILS/.venv/bin/pip" install -q --upgrade pip
+"$UTILS/.venv/bin/pip" install -q -r "$UTILS/requirements.txt"
+
+stow --dir="$DOTFILES" --target="$HOME" utils
+```
+
+### `utils/.local/bin/llm-concat`
+
+```python
+#!/usr/bin/env python3
+import os
+import sys
+from pathlib import Path
+
+# Re-run under the shared utils venv (dotfiles/utils/.venv) if it exists.
+# resolve() follows the stow symlink back into the repo.
+_VENV = Path(__file__).resolve().parents[2] / ".venv"
+if (_VENV / "bin" / "python3").exists() and Path(sys.prefix).resolve() != _VENV.resolve():
+    os.execv(_VENV / "bin" / "python3", [str(_VENV / "bin" / "python3"), __file__, *sys.argv[1:]])
+
+import argparse
+import fnmatch
+import re
+import subprocess
+import tempfile
+
+try:
+    from tree_sitter_language_pack import get_parser
+except ImportError:
+    get_parser = None
+
+# Directories whose contents are always treated as sensitive.
+SENSITIVE_DIRS = {".ssh", ".aws", ".gnupg", ".azure", ".kube", ".docker", ".secrets", "secrets"}
+
+# Filename patterns (matched case-insensitively) treated as sensitive.
+SENSITIVE_PATTERNS = [
+    ".env", ".env.*", "*.env",
+    "*.pem", "*.key", "*.crt", "*.cer", "*.der", "*.p12", "*.pfx",
+    "*.jks", "*.keystore", "*.kdbx", "*.gpg", "*.asc",
+    "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*",
+    ".netrc", ".npmrc", ".pypirc", ".pgpass", ".htpasswd", ".git-credentials",
+    "credentials", "credentials.json", "credentials.y*ml", "credentials.xml",
+    "secrets.json", "secrets.y*ml", "secrets.toml", "*.secret", "*.secrets",
+    "service-account*.json", "*serviceaccount*.json",
+    "*.tfstate", "*.tfstate.*", "*.tfvars",
+]
+
+# Templates that match the patterns above but are safe to share.
+SAFE_OVERRIDES = [".env.example", ".env.sample", ".env.template", ".env.dist", "*.tfvars.example"]
+
+
+# ---------- signature extraction ----------
+
+EXT_LANG = {
+    ".py": "python", ".pyi": "python",
+    ".go": "go", ".rs": "rust", ".java": "java", ".php": "php",
+    ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript", ".jsx": "javascript",
+    ".ts": "typescript", ".mts": "typescript", ".cts": "typescript", ".tsx": "tsx",
+}
+
+BLOCK_TYPES = {"block", "statement_block", "constructor_body", "compound_statement"}
+ATTACHED = {"comment", "line_comment", "block_comment", "attribute_item"}
+UNWRAP = {"decorated_definition": "definition", "export_statement": "declaration"}
+
+REDACTED_PY = b"...  # redacted"
+REDACTED_BRACE = b"{ /* redacted */ }"
+
+# keep() verdicts: True = public, False = private (kept with --include-private),
+# None = not a declaration (always dropped).
+
+
+def _name(node) -> str:
+    n = node.child_by_field_name("name")
+    return n.text.decode("utf-8", "replace") if n is not None else ""
+
+
+def _py_keep(node, decl, scope, ctx):
+    if decl.type in ("function_definition", "class_definition"):
+        name = _name(decl)
+        return not name.startswith("_") or (name.startswith("__") and name.endswith("__"))
+    if node.type in ("import_statement", "import_from_statement", "future_import_statement",
+                     "expression_statement", "type_alias_statement"):
+        return True
+    return None  # e.g. `if __name__ == "__main__":`, top-level loops
+
+
+def _go_keep(node, decl, scope, ctx):
+    if decl.type in ("function_declaration", "method_declaration"):
+        return _name(decl)[:1].isupper()
+    if decl.type == "type_declaration":
+        return any(_name(s)[:1].isupper() for s in decl.named_children if s.type in ("type_spec", "type_alias"))
+    return True
+
+
+def _rust_keep(node, decl, scope, ctx):
+    if scope is not None and (scope.type == "trait_item" or
+                              (scope.type == "impl_item" and scope.child_by_field_name("trait") is not None)):
+        return True
+    if decl.type in ("impl_item", "use_declaration", "macro_invocation", "inner_attribute_item"):
+        return True
+    return any(c.type == "visibility_modifier" and c.text == b"pub" for c in decl.children)
+
+
+def _java_keep(node, decl, scope, ctx):
+    if scope is not None and scope.type == "interface_declaration":
+        return True
+    if decl.type in ("package_declaration", "import_declaration"):
+        return True
+    mods = next((c for c in decl.children if c.type == "modifiers"), None)
+    return mods is not None and b"public" in mods.text.split()
+
+
+def _js_keep(node, decl, scope, ctx):
+    if scope is None:
+        if not ctx["has_exports"]:
+            return True  # script / CommonJS file: no export info, keep everything
+        if node.type in ("export_statement", "import_statement"):
+            return True
+        if node.type == "expression_statement":
+            return None  # top-level side effects, e.g. app.listen()
+        return False
+    if any(c.type == "accessibility_modifier" and c.text != b"public" for c in decl.children):
+        return False
+    return not any(c.type == "private_property_identifier" for c in decl.children)
+
+
+PHP_TOP_LEVEL = {
+    "php_tag", "declare_statement", "namespace_definition", "namespace_use_declaration",
+    "function_definition", "class_declaration", "interface_declaration",
+    "trait_declaration", "enum_declaration", "const_declaration",
+}
+
+
+def _php_keep(node, decl, scope, ctx):
+    if scope is None or scope.type == "namespace_definition":
+        # Top-level functions and classes have no visibility in PHP: always public.
+        # Inline HTML, echo, add_action(...) and other side effects are dropped.
+        return True if node.type in PHP_TOP_LEVEL else None
+    if scope.type == "interface_declaration":
+        return True
+    # Class / trait / enum members: public unless marked private or protected.
+    vis = next((c for c in decl.children if c.type == "visibility_modifier"), None)
+    return vis is None or vis.text.lower() == b"public"
+
+
+_JS = dict(keep=_js_keep,
+           scopes={"class_declaration", "abstract_class_declaration", "class"},
+           funcs={"function_declaration", "generator_function_declaration", "function_expression",
+                  "function", "arrow_function", "method_definition"})
+
+LANGS = {
+    "python": dict(keep=_py_keep, scopes={"class_definition"}, funcs={"function_definition"}),
+    "go": dict(keep=_go_keep, scopes=set(),
+               funcs={"function_declaration", "method_declaration", "func_literal"}),
+    "rust": dict(keep=_rust_keep, scopes={"impl_item", "trait_item", "mod_item"},
+                 funcs={"function_item", "closure_expression"}),
+    "java": dict(keep=_java_keep, scopes={"class_declaration", "interface_declaration"},
+                 funcs={"method_declaration", "constructor_declaration", "lambda_expression"}),
+    "php": dict(keep=_php_keep,
+                scopes={"namespace_definition", "class_declaration", "interface_declaration",
+                        "trait_declaration", "enum_declaration"},
+                funcs={"function_definition", "method_declaration",
+                       "anonymous_function", "anonymous_function_creation_expression"}),
+    "javascript": _JS, "typescript": _JS, "tsx": _JS,
+}
+
+
+def signatures(src: bytes, suffix: str, include_private: bool = False) -> str | None:
+    """Return declarations with bodies redacted, or None if the language is unsupported."""
+    lang = EXT_LANG.get(suffix.lower())
+    if lang is None or get_parser is None:
+        return None
+    cfg = LANGS[lang]
+    root = get_parser(lang).parse(src).root_node
+    ctx = {"has_exports": any(c.type == "export_statement" for c in root.named_children)}
+    edits: list[tuple[int, int, bytes]] = []
+
+    def line_start(pos: int) -> int:
+        return src.rfind(b"\n", 0, pos) + 1
+
+    def on_own_line(node) -> bool:
+        return not src[line_start(node.start_byte):node.start_byte].strip()
+
+    def delete(node):
+        # Take attached comments / attributes directly above the node with it.
+        first, prev = node, node.prev_named_sibling
+        while (prev is not None and prev.type in ATTACHED and on_own_line(prev)
+               and prev.end_point[0] >= first.start_point[0] - 1):
+            first, prev = prev, prev.prev_named_sibling
+        s, e = first.start_byte, node.end_byte
+        if on_own_line(first):
+            s = line_start(s)
+        while e < len(src) and src[e:e + 1] in (b" ", b"\t"):
+            e += 1
+        if src[e:e + 1] == b"\n":
+            e += 1
+        edits.append((s, e, b""))
+
+    def redact(body):
+        if lang == "python":
+            first = body.named_children[0] if body.named_children else None
+            is_doc = (first is not None and first.type == "expression_statement"
+                      and first.named_children and first.named_children[0].type == "string")
+            if is_doc:
+                indent = src[line_start(first.start_byte):first.start_byte]
+                edits.append((first.end_byte, body.end_byte, b"\n" + indent + REDACTED_PY))
+            else:
+                edits.append((body.start_byte, body.end_byte, REDACTED_PY))
+        else:
+            edits.append((body.start_byte, body.end_byte, REDACTED_BRACE))
+
+    def elide(node):
+        if node.type in cfg["funcs"]:
+            body = node.child_by_field_name("body")
+            if body is not None and body.type in BLOCK_TYPES:
+                redact(body)
+                return
+        for c in node.named_children:
+            elide(c)
+
+    def visit(scope_node, owner):
+        for child in scope_node.named_children:
+            if child.type in ATTACHED:
+                continue  # kept unless removed along with the item below it
+            f = UNWRAP.get(child.type)
+            decl = (child.child_by_field_name(f) if f else None) or child
+            verdict = cfg["keep"](child, decl, owner, ctx)
+            if verdict is None or (verdict is False and not include_private):
+                delete(child)
+                continue
+            if decl.type in cfg["scopes"]:
+                body = decl.child_by_field_name("body")
+                if body is not None:
+                    visit(body, decl)
+                    continue
+            elide(child)
+
+    visit(root, None)
+    out = bytearray(src)
+    for s, e, rep in sorted(edits, reverse=True):
+        out[s:e] = rep
+    return re.sub(r"\n{3,}", "\n\n", out.decode("utf-8", errors="replace"))
+
+
+# ---------- file selection ----------
+
+def git(args: list[str], cwd: Path | None = None) -> list[str]:
+    try:
+        res = subprocess.run(["git", *args], cwd=cwd, capture_output=True)
+    except FileNotFoundError:
+        sys.exit("Error: git is not installed or not on PATH.")
+    if res.returncode != 0:
+        sys.exit(f"Error running git {args[0]}: {res.stderr.decode(errors='replace').strip()}")
+    return [p for p in res.stdout.decode("utf-8", errors="surrogateescape").split("\0") if p]
+
+
+def list_repo_files(root: Path, ignore_name: str | None, untracked: bool) -> list[Path]:
+    cmd = ["ls-files", "-z", "--cached"]
+    if untracked:
+        cmd += ["--others", "--exclude-standard"]
+    files = set(git(cmd, cwd=root))
+
+    if ignore_name:
+        # Ripgrep semantics: a .ignore in any directory applies to that directory
+        # and below, with gitignore syntax (anchoring, **, !negation, dir/ rules).
+        ign = ["ls-files", "-z", "--cached", "--ignored", f"--exclude-per-directory={ignore_name}"]
+        if untracked:
+            ign.append("--others")
+        files -= set(git(ign, cwd=root))
+
+    return sorted(Path(p) for p in files)
+
+
+def select_files(all_files: list[Path], targets: list[tuple[str, ...]]):
+    """Keep files under any target. A file is 'hidden' if a dot-named component
+    appears below the deepest target covering it; dot components the user typed
+    as part of a target are explicit and allowed."""
+    target_set = set(targets)
+    selected, hidden, matched = [], set(), set()
+    for f in all_files:
+        parts = f.parts
+        hits = [i for i in range(len(parts) + 1) if parts[:i] in target_set]
+        if not hits:
+            continue
+        selected.append(f)
+        matched.update(parts[:i] for i in hits)
+        deepest = max(hits)
+        if any(p.startswith(".") for p in parts[deepest:]):
+            hidden.add(f)
+    return selected, hidden, matched
+
+
+def is_sensitive(rel_path: Path) -> bool:
+    name = rel_path.name.lower()
+    if any(fnmatch.fnmatchcase(name, pat) for pat in SAFE_OVERRIDES):
+        return False
+    if any(part.lower() in SENSITIVE_DIRS for part in rel_path.parts[:-1]):
+        return True
+    return any(fnmatch.fnmatchcase(name, pat) for pat in SENSITIVE_PATTERNS)
+
+
+def read_stdin_paths(null_sep: bool) -> list[str]:
+    data = sys.stdin.buffer.read().decode("utf-8", errors="surrogateescape")
+    items = data.split("\0") if null_sep else (line.rstrip("\r") for line in data.split("\n"))
+    return [p for p in items if p.strip()]
+
+
+def open_temp_output(out_path: Path):
+    """Create a temp file next to out_path so the final rename is atomic."""
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{out_path.name}.", suffix=".tmp", dir=out_path.parent)
+    except OSError as e:
+        sys.exit(f"Error: cannot write to {out_path}: {e.strerror}")
+    # mkstemp creates files as 0600; match what a normal open() would produce.
+    umask = os.umask(0)
+    os.umask(umask)
+    os.chmod(fd, 0o666 & ~umask)
+    return Path(tmp_name), os.fdopen(fd, "w", encoding="utf-8", errors="replace")
+
+
+# ---------- main ----------
+
+def main():
+    parser = argparse.ArgumentParser(description="Concatenate git-tracked files for LLM context.")
+    parser.add_argument("paths", nargs="*",
+                        help="Files or directories to include (default: entire repo). "
+                             "Use '-' to read paths from stdin.")
+    parser.add_argument("-0", "--null", action="store_true",
+                        help="With '-', paths on stdin are NUL-separated (rg -l0, fd -0, find -print0).")
+    parser.add_argument("-o", "--output", default=None,
+                        help="Write to this file instead of stdout ('-' also means stdout).")
+    parser.add_argument("-s", "--signatures", action="store_true",
+                        help="Emit only public declarations with bodies redacted "
+                             "(needs tree-sitter-language-pack; installed by dotfiles/setup.sh).")
+    parser.add_argument("--include-private", action="store_true",
+                        help="With --signatures, also include private declarations (bodies still redacted).")
+    parser.add_argument("--no-ignore", action="store_true", help="Do not filter using .ignore files.")
+    parser.add_argument("--untracked", action="store_true",
+                        help="Also include untracked files (respecting .gitignore). Implied when reading stdin.")
+    parser.add_argument("--include-dotfiles", "--hidden", dest="include_dotfiles", action="store_true",
+                        help="Include files and directories whose names start with '.'.")
+    parser.add_argument("--include-secrets", action="store_true",
+                        help="Include files that look like credentials (.env, keys, tfstate, ...). "
+                             "Required even for explicitly listed files.")
+    parser.add_argument("--max-size", type=int, default=512,
+                        help="Skip files larger than this many KB (0 = no limit, default: 512).")
+    args = parser.parse_args()
+
+    if args.include_private and not args.signatures:
+        sys.exit("Error: --include-private requires --signatures.")
+    if args.signatures and get_parser is None:
+        sys.exit("Error: --signatures needs tree-sitter-language-pack. Run dotfiles/setup.sh.")
+
+    # Collect target paths from argv and/or stdin ('-').
+    use_stdin = "-" in args.paths
+    raw_paths = [p for p in args.paths if p != "-"]
+    if use_stdin:
+        stdin_paths = read_stdin_paths(args.null)
+        if not stdin_paths:
+            sys.exit("Error: no paths received on stdin.")
+        raw_paths += stdin_paths
+    elif not raw_paths:
+        raw_paths = ["."]
+    untracked = args.untracked or use_stdin
+
+    toplevel = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if toplevel.returncode != 0:
+        sys.exit("Error: Not inside a git repository.")
+    repo_root = Path(toplevel.stdout.strip()).resolve()
+
+    cwd = Path.cwd().resolve()
+    targets: list[tuple[str, ...]] = []
+    for p in raw_paths:
+        abs_p = (cwd / p).resolve()
+        try:
+            targets.append(abs_p.relative_to(repo_root).parts)  # repo root becomes ()
+        except ValueError:
+            sys.exit(f"Error: Path '{p}' is outside the git repository ({repo_root}).")
+
+    ignore_name = None if args.no_ignore else ".ignore"
+    all_files = list_repo_files(repo_root, ignore_name, untracked)
+    files, hidden, matched = select_files(all_files, targets)
+
+    unmatched = sorted(set(targets) - matched)
+    if unmatched:
+        shown = ", ".join("/".join(t) or "." for t in unmatched[:5])
+        more = f" (+{len(unmatched) - 5} more)" if len(unmatched) > 5 else ""
+        print(f"Warning: {len(unmatched)} path(s) matched no files: {shown}{more}", file=sys.stderr)
+    if not files:
+        print("Warning: no files matched.", file=sys.stderr)
+
+    to_stdout = args.output in (None, "-")
+    out_path = None if to_stdout else (cwd / args.output).resolve()
+    max_bytes = args.max_size * 1024
+
+    tmp_path = None
+    if to_stdout:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        out = sys.stdout
+    else:
+        tmp_path, out = open_temp_output(out_path)
+
+    included = skipped_large = skipped_dot = 0
+    skipped_secret: list[Path] = []
+    completed = False
+    try:
+        for rel_path in files:
+            # Sensitive check runs first and applies to every source of paths
+            # (directory scan, explicit argument, or stdin).
+            if not args.include_secrets and is_sensitive(rel_path):
+                skipped_secret.append(rel_path)
+                continue
+            if not args.include_dotfiles and rel_path in hidden:
+                skipped_dot += 1
+                continue
+
+            full_path = repo_root / rel_path
+            if full_path.is_symlink() or not full_path.is_file():
+                continue
+            if out_path and full_path.resolve() == out_path:
+                continue
+            if max_bytes and full_path.stat().st_size > max_bytes:
+                skipped_large += 1
+                continue
+            try:
+                data = full_path.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in data[:8192]:
+                continue
+
+            content = data.decode("utf-8", errors="replace")
+            label = ""
+            if args.signatures:
+                sig = signatures(data, rel_path.suffix, args.include_private)
+                if sig is not None:
+                    content, label = sig, " (signatures)"
+
+            out.write(f"=== FILE: {rel_path.as_posix()}{label} ===\n")
+            out.write(content)
+            if not content.endswith("\n"):
+                out.write("\n")
+            out.write("\n")
+            included += 1
+        if to_stdout:
+            out.flush()  # surface BrokenPipeError here rather than at interpreter exit
+        completed = True
+    finally:
+        if tmp_path is not None:
+            out.close()
+            if completed:
+                os.replace(tmp_path, out_path)
+            else:
+                tmp_path.unlink(missing_ok=True)
+
+    if skipped_secret:
+        print(f"Warning: skipped {len(skipped_secret)} credential-like file(s); "
+              f"pass --include-secrets to include them:", file=sys.stderr)
+        for p in skipped_secret:
+            print(f"  {p.as_posix()}", file=sys.stderr)
+
+    notes = []
+    if skipped_secret:
+        notes.append(f"{len(skipped_secret)} credential-like")
+    if skipped_dot:
+        notes.append(f"{skipped_dot} dotfiles")
+    if skipped_large:
+        notes.append(f"{skipped_large} over {args.max_size} KB")
+    msg = f"Bundled {included} files"
+    if not to_stdout:
+        msg += f" into {args.output}"
+    if notes:
+        msg += f" (skipped {', '.join(notes)})"
+    print(msg, file=sys.stderr)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        sys.exit(130)
+    except BrokenPipeError:
+        # Downstream reader (e.g. `head`) closed the pipe; exit quietly.
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        sys.exit(141)
+```

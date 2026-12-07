@@ -1,4 +1,5 @@
 karabiner/.config/karabiner/automatic_backups
 lazygit/Library/Application Support/lazygit
+utils/.venv/
 vim/.config/nvim/.netrwhist
 /srt-agent/.config/srt-agent/home/pi/.pi/agent/models.json

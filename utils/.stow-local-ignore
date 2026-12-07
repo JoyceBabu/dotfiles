@@ -1,0 +1,6 @@
+\.venv
+^/requirements\.txt
+\.git
+\.gitignore
+^/README.*
+^/LICENSE.*

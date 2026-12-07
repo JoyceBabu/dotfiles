@@ -2,6 +2,10 @@
 
 # https://writingco.de/how-to-manage-your-dotfiles-with-stow
 
+set -euo pipefail
+
+DOTFILES="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/"
+
 # make sure we have pulled in and updated any submodules
 git submodule init
 git submodule update
@@ -25,6 +29,7 @@ useronly=(
     ripgrep
     srt-agent
     tmux
+    utils
     vim
     wezterm
     warpd
@@ -44,7 +49,14 @@ stowit() {
 }
 
 echo ""
-echo "Stowing apps for user: ${whoami}"
+echo "Setting up shared Python venv for utils (not version controlled)"
+UTILS="${DOTFILES}utils"
+python3 -m venv "$UTILS/.venv"
+"$UTILS/.venv/bin/pip" install -q --upgrade pip
+"$UTILS/.venv/bin/pip" install -q -r "$UTILS/requirements.txt"
+echo ""
+
+echo "Stowing apps for user: $(whoami)"
 
 # install apps available to local users and root
 for app in ${base[@]}; do
