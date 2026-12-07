@@ -1,10 +1,13 @@
 // srt-agent global config: the baseline for EVERY agent and project.
+// ~/.config/srt-agent/config.jsonc
+//
 // Not here because the launcher sets them itself on every launch:
 //   allowPty, allowAppleEvents, enableWeaker*, network.allowLocalBinding
 //   (--allow-local-binding), and denyRead of / and your home folder.
 {
   "baseSettings": "~/.srt-settings.json",
   "agentHome": "isolated",
+  "notify": {"command": ["/usr/local/libexec/srt-agent-notify"]},
   "network": {
     "allowedDomains": [
       "github.com",
