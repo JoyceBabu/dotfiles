@@ -7,7 +7,12 @@
 {
   "baseSettings": "~/.srt-settings.json",
   "agentHome": "isolated",
-  "notify": {"command": ["/usr/local/libexec/srt-agent-notify"]},
+  "notify": {
+    "command": ["/usr/local/libexec/srt-agent-notify"]
+  },
+  "networkApproval": {
+    "live": true
+  },
   "network": {
     "allowedDomains": [
       "github.com",

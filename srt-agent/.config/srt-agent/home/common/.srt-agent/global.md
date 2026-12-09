@@ -1,1 +1,1 @@
-/Users/joyce/.agents/AGENTS.md
+../../../../../../.agents/AGENTS.md
